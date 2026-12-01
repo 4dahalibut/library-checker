@@ -186,8 +186,148 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { "Content-Type": "application/json" },
   });
+  // Logged out (or the login expired): show the login screen, and leave the caller
+  // waiting so its error handling doesn't paint over it
+  if (res.status === 401 && path !== "/me") {
+    me = null;
+    void route();
+    return new Promise<T>(() => {});
+  }
   if (!res.ok) throw new Error(`${res.status}`);
   return res.json();
+}
+
+/** Like api, but hands back the server's error message for forms to show */
+async function send<T>(path: string, body: unknown): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`${API_URL}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? { ok: true, data } : { ok: false, error: data.error ?? "Something went wrong" };
+  } catch {
+    return { ok: false, error: "Couldn't reach the server. Check your connection." };
+  }
+}
+
+// --- Accounts ---
+
+interface Me {
+  id: number;
+  username: string;
+}
+
+/** Who's logged in on this device: undefined until checked, null when no one is */
+let me: Me | null | undefined;
+
+function renderLogin(mode: "login" | "signup" = "login"): void {
+  const signup = mode === "signup";
+  app.innerHTML = `
+    <header class="home-header">
+      <div>
+        <h1>Workouts</h1>
+        <p class="greeting">${signup ? "Make an account to start." : "Log in to see your workouts."}</p>
+      </div>
+    </header>
+    <form class="account-form sticker" novalidate>
+      <div class="account-tabs" role="tablist">
+        <button type="button" role="tab" class="account-tab${signup ? "" : " on"}" data-mode="login" aria-selected="${!signup}">Log in</button>
+        <button type="button" role="tab" class="account-tab${signup ? " on" : ""}" data-mode="signup" aria-selected="${signup}">Sign up</button>
+      </div>
+      <label class="account-field">
+        <span>Username</span>
+        <input name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+      </label>
+      <label class="account-field">
+        <span>Password</span>
+        <input name="password" type="password" autocomplete="${signup ? "new-password" : "current-password"}" required>
+      </label>
+      ${signup ? `<p class="account-hint">Letters, numbers, - and _ for the username; 6+ characters for the password.</p>` : ""}
+      <p class="account-error" role="alert" hidden></p>
+      <button class="start account-go sticker">${signup ? "Sign up" : "Log in"}</button>
+    </form>`;
+  const form = app.querySelector<HTMLFormElement>(".account-form")!;
+  form.querySelectorAll<HTMLButtonElement>(".account-tab").forEach((tab) =>
+    tab.addEventListener("click", () => renderLogin(tab.dataset.mode as "login" | "signup"))
+  );
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const go = form.querySelector<HTMLButtonElement>(".account-go")!;
+    const error = form.querySelector<HTMLElement>(".account-error")!;
+    go.disabled = true;
+    const result = await send<{ user: Me }>(signup ? "/register" : "/login", {
+      username: form.username.value.trim(),
+      password: form.password.value,
+    });
+    go.disabled = false;
+    if (!result.ok) {
+      error.hidden = false;
+      error.textContent = result.error;
+      return;
+    }
+    me = result.data.user;
+    route();
+  });
+  form.querySelector<HTMLInputElement>("input")!.focus();
+}
+
+/** A one-time link to choose a password (how existing accounts get theirs) */
+async function renderSetup(token: string): Promise<void> {
+  app.innerHTML = `<p class="loading">Loading…</p>`;
+  const res = await fetch(`${API_URL}/setup/${token}`).catch(() => null);
+  const info = res && res.ok ? ((await res.json()) as { username: string }) : null;
+  if (!info) {
+    app.innerHTML = `
+      <header class="home-header"><div><h1>Workouts</h1></div></header>
+      <p class="empty">This link has expired or already been used.</p>
+      <a class="link-button account-switch" href="#">Go to log in</a>`;
+    return;
+  }
+  app.innerHTML = `
+    <header class="home-header">
+      <div>
+        <h1>Workouts</h1>
+        <p class="greeting">Choose a password for <strong>${escapeHtml(info.username)}</strong>.</p>
+      </div>
+    </header>
+    <form class="account-form sticker" novalidate>
+      <input type="text" name="username" autocomplete="username" value="${escapeHtml(info.username)}" hidden>
+      <label class="account-field">
+        <span>New password</span>
+        <input name="password" type="password" autocomplete="new-password" required>
+      </label>
+      <p class="account-hint">At least 6 characters.</p>
+      <p class="account-error" role="alert" hidden></p>
+      <button class="start account-go sticker">Save and log in</button>
+    </form>`;
+  const form = app.querySelector<HTMLFormElement>(".account-form")!;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const go = form.querySelector<HTMLButtonElement>(".account-go")!;
+    const error = form.querySelector<HTMLElement>(".account-error")!;
+    go.disabled = true;
+    const result = await send<{ user: Me }>(`/setup/${token}`, { password: form.password.value });
+    go.disabled = false;
+    if (!result.ok) {
+      error.hidden = false;
+      error.textContent = result.error;
+      return;
+    }
+    me = result.data.user;
+    // Drop the used token from the address bar and history
+    history.replaceState(null, "", location.pathname);
+    route();
+  });
+  form.querySelector<HTMLInputElement>('input[name="password"]')!.focus();
+}
+
+async function logOut(): Promise<void> {
+  await fetch(`${API_URL}/logout`, { method: "POST" }).catch(() => null);
+  me = null;
+  history.replaceState(null, "", location.pathname);
+  route();
 }
 
 // Saves are fire-and-forget from the UI's point of view; the status spot only speaks up
@@ -663,15 +803,28 @@ async function renderHome(keepScroll = false): Promise<void> {
       </div>
       ${heroCard()}
     </header>
+    ${
+      sequences.length
+        ? ""
+        : `<p class="setup-note sticker">Your workouts aren't set up yet. Once they are, your week fills in here.</p>`
+    }
     <section>
       <h2 id="week-heading">${weekOpen ? "This week" : "Today"}</h2>
       <div class="week-list sticker${weekOpen ? "" : " collapsed"}">${rows}</div>
     </section>
+    <a class="crew-link sticker" href="#crew">
+      <span><strong>Everyone</strong><span class="crew-link-sub">See when everybody worked out</span></span>
+      <span class="crew-link-arrow" aria-hidden="true">›</span>
+    </a>
     <section>
       <h2>Log</h2>
       ${sessions.length ? `<div class="history sticker">${history}</div>` : history}
     </section>
+    <footer class="account-footer">
+      Logged in as <strong>${escapeHtml(me?.username ?? "")}</strong> · <button id="log-out" class="link-button">Log out</button>
+    </footer>
   `;
+  document.getElementById("log-out")!.addEventListener("click", () => void logOut());
   if (keepScroll) window.scrollTo(0, scrollY);
 
   app.querySelectorAll<HTMLButtonElement>(".pain-entry").forEach((btn) => btn.addEventListener("click", openPainSheet));
@@ -2244,19 +2397,169 @@ function openHoldPanel(item: SessionItem, session: Session, applySets: (n: numbe
   );
 }
 
+// --- Everyone: a shared calendar of who worked out when ---
+
+interface CrewSession {
+  date: string;
+  userId: number;
+  username: string;
+  sequenceName: string;
+  minutes: number | null;
+}
+
+// One color per person, in sign-up order
+const CREW_COLORS = ["#ff6f4f", "#3d7dff", "#1f9d5c", "#9150f0", "#d98a00", "#e0438a", "#0d9b9b", "#7a5a2e"];
+
+async function renderCrew(month?: string): Promise<void> {
+  const today = localToday();
+  const ym = month ?? today.slice(0, 7);
+  const [y, m] = ym.split("-").map(Number);
+  const first = `${ym}-01`;
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const lead = (new Date(y, m - 1, 1).getDay() + 6) % 7; // Monday first
+  const gridStart = shiftDate(first, -lead);
+  const cellCount = Math.ceil((lead + daysInMonth) / 7) * 7;
+  const gridEnd = shiftDate(gridStart, cellCount - 1);
+  const monthOf = (offset: number) => {
+    const d = new Date(y, m - 1 + offset, 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  };
+  const monthName = new Date(y, m - 1, 1).toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  const isThisMonth = ym === today.slice(0, 7);
+
+  app.innerHTML = `<p class="loading">Loading…</p>`;
+  let data: { me: number; users: { id: number; username: string }[]; sessions: CrewSession[] };
+  try {
+    data = await api(`/crew?from=${gridStart}&to=${gridEnd}`);
+  } catch {
+    app.innerHTML = `<p class="loading">Couldn't load the calendar. Check your connection.</p>`;
+    return;
+  }
+  const color = (userId: number) =>
+    CREW_COLORS[Math.max(0, data.users.findIndex((u) => u.id === userId)) % CREW_COLORS.length];
+  const nameOf = (userId: number, username: string) => (userId === data.me ? "You" : username);
+  const byDate = new Map<string, CrewSession[]>();
+  for (const s of data.sessions) byDate.set(s.date, [...(byDate.get(s.date) ?? []), s]);
+  const dot = (userId: number, username: string) =>
+    `<span class="crew-dot" style="--c: ${color(userId)}" title="${escapeHtml(nameOf(userId, username))}">${escapeHtml(
+      username.slice(0, 1).toUpperCase()
+    )}</span>`;
+
+  const cells = Array.from({ length: cellCount }, (_, i) => {
+    const date = shiftDate(gridStart, i);
+    const people = [...new Map((byDate.get(date) ?? []).map((s) => [s.userId, s])).values()];
+    const shown = people.slice(0, 4);
+    const label = `${formatDate(date)}: ${
+      people.length ? people.map((p) => nameOf(p.userId, p.username)).join(", ") : "nobody"
+    }`;
+    return `
+      <button class="crew-day${date.slice(0, 7) === ym ? "" : " out"}${date === today ? " today" : ""}${
+        people.length ? " has" : ""
+      }" data-date="${date}" aria-label="${escapeHtml(label)}"${people.length ? "" : " disabled"}>
+        <span class="crew-num">${dayNumber(date)}</span>
+        <span class="crew-dots">${shown.map((p) => dot(p.userId, p.username)).join("")}${
+      people.length > shown.length ? `<span class="crew-more">+${people.length - shown.length}</span>` : ""
+    }</span>
+      </button>`;
+  }).join("");
+
+  // Workouts this month per person, busiest first
+  const inMonth = data.sessions.filter((s) => s.date.slice(0, 7) === ym);
+  const counts = data.users
+    .map((u) => ({ ...u, count: inMonth.filter((s) => s.userId === u.id).length }))
+    .filter((u) => u.count > 0 || u.id === data.me)
+    .sort((a, b) => b.count - a.count);
+
+  app.innerHTML = `
+    <header class="session-header">
+      <a class="back" href="#" aria-label="Back">‹</a>
+      <div class="session-title">
+        <h1>Everyone</h1>
+        <p>Who worked out when</p>
+      </div>
+    </header>
+    <div class="crew-month sticker">
+      <div class="crew-nav">
+        <a class="crew-step" href="#crew-${monthOf(-1)}" aria-label="Previous month">‹</a>
+        <span class="crew-title">${monthName}</span>
+        ${
+          isThisMonth
+            ? `<span class="crew-step" aria-hidden="true"></span>`
+            : `<a class="crew-step" href="#crew-${monthOf(1)}" aria-label="Next month">›</a>`
+        }
+      </div>
+      <div class="crew-grid">
+        ${SHORT_DAYS.map((d) => `<span class="crew-dow">${d.slice(0, 1)}</span>`).join("")}
+        ${cells}
+      </div>
+    </div>
+    <ul class="crew-legend">
+      ${counts
+        .map(
+          (u) =>
+            `<li>${dot(u.id, u.username)}<span>${escapeHtml(nameOf(u.id, u.username))}</span><span class="crew-count">${
+              u.count
+            } workout${u.count === 1 ? "" : "s"}</span></li>`
+        )
+        .join("")}
+    </ul>`;
+
+  app.querySelectorAll<HTMLButtonElement>(".crew-day.has").forEach((cell) =>
+    cell.addEventListener("click", () => {
+      const date = cell.dataset.date!;
+      const list = (byDate.get(date) ?? [])
+        .map(
+          (s) => `
+          <li>
+            ${dot(s.userId, s.username)}
+            <span><strong>${escapeHtml(nameOf(s.userId, s.username))}</strong> · ${escapeHtml(s.sequenceName)}${
+            s.minutes && s.minutes >= 1 ? `<span class="crew-min"> · ${minutesText(s.minutes)}</span>` : ""
+          }</span>
+          </li>`
+        )
+        .join("");
+      const [yy, mm, dd] = date.split("-").map(Number);
+      const title = new Date(yy, mm - 1, dd).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+      openSheet(title, `<ul class="crew-list">${list}</ul>`, () => {});
+    })
+  );
+}
+
 // --- Routing ---
 
-function route(): void {
+async function route(): Promise<void> {
   window.scrollTo(0, 0);
-  const session = location.hash.match(/^#session-(\d+)$/);
-  const preview = location.hash.match(/^#sequence-(.+)$/);
-  painButton.hidden = !!preview;
   // A rest timer belongs to the workout it was started in
   stopRest();
+  const setup = location.hash.match(/^#setup-([0-9a-f]+)$/);
+  if (setup) {
+    painButton.hidden = true;
+    void renderSetup(setup[1]);
+    return;
+  }
+  if (me === undefined) {
+    app.innerHTML = `<p class="loading">Loading…</p>`;
+    try {
+      me = (await api<{ user: Me | null }>("/me")).user;
+    } catch {
+      app.innerHTML = `<p class="loading">Couldn't load workouts. Check your connection and reopen.</p>`;
+      return;
+    }
+  }
+  if (!me) {
+    painButton.hidden = true;
+    renderLogin();
+    return;
+  }
+  const session = location.hash.match(/^#session-(\d+)$/);
+  const preview = location.hash.match(/^#sequence-(.+)$/);
+  const crew = location.hash.match(/^#crew(?:-(\d{4}-\d{2}))?$/);
+  painButton.hidden = !!preview || !!crew;
   if (session) renderSession(Number(session[1]));
   else if (preview) renderPreview(decodeURIComponent(preview[1]));
+  else if (crew) void renderCrew(crew[1]);
   else renderHome();
 }
 
-window.addEventListener("hashchange", route);
-route();
+window.addEventListener("hashchange", () => void route());
+void route();

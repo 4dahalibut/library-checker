@@ -1,9 +1,9 @@
 import { Router, type RequestHandler } from "express";
-import { createHash, timingSafeEqual } from "crypto";
 import type { Exercise, Ladder, PlanItem, Rung, Sequence, SequenceItem, Unit } from "./types.js";
 import { buildWeek, weekStart, addDays } from "./plan.js";
 import {
   workoutDb,
+  migrationError,
   listExercises,
   saveExercise,
   saveGuide,
@@ -46,8 +46,29 @@ import {
   updateSessionItem,
   updateSessionNotes,
   deleteSession,
+  sequenceNames,
+  crewSessions,
+  listUsers,
   type ItemUpdate,
 } from "./db.js";
+import {
+  requireUser,
+  hasAdminToken,
+  findUser,
+  createUser,
+  checkPassword,
+  tooManyFailures,
+  startLogin,
+  endLogin,
+  loginToken,
+  cookieUser,
+  createSetupLink,
+  setupLinkUser,
+  useSetupLink,
+  USERNAME_RE,
+  MIN_PASSWORD,
+  type User,
+} from "./auth.js";
 
 export const workoutRouter = Router();
 
@@ -58,33 +79,128 @@ function isNumberOrNull(value: unknown): value is number | null {
 }
 
 workoutRouter.get("/api/health", (_req, res) => {
+  if (migrationError) {
+    res.status(503).json({ ok: false, error: "Database update failed" });
+    return;
+  }
   workoutDb.prepare("SELECT 1").get();
   res.json({ ok: true });
 });
 
-// --- Sequences and exercises ---
-// Reads are open like the rest of the app. Writes need WORKOUT_ADMIN_TOKEN as a
-// bearer token, since there's no login and the URL is public.
-
-const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-
-function digest(s: string): Buffer {
-  return createHash("sha256").update(s).digest();
-}
-
-const requireAdmin: RequestHandler = (req, res, next) => {
-  const token = process.env.WORKOUT_ADMIN_TOKEN;
-  if (!token) {
-    res.status(503).json({ error: "Editing is off: WORKOUT_ADMIN_TOKEN is not set" });
-    return;
-  }
-  const given = (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
-  if (!given || !timingSafeEqual(digest(given), digest(token))) {
-    res.status(401).json({ error: "Wrong or missing token" });
+// Nothing else works on a half-updated database
+workoutRouter.use("/api", (_req, res, next) => {
+  if (migrationError) {
+    res.status(503).json({ error: "The workout database couldn't be updated. Nothing was changed." });
     return;
   }
   next();
-};
+});
+
+// --- Accounts ---
+// Everything below the login routes needs a logged-in user (or the admin token, for
+// scripts), and only ever touches that user's own data.
+
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** The logged-in user's id, set by requireUser */
+const U = (res: { locals: Record<string, unknown> }) => (res.locals.user as User).id;
+
+function credentials(body: unknown): { username: string; password: string } | string {
+  const { username, password } = (body ?? {}) as Record<string, unknown>;
+  if (typeof username !== "string" || !USERNAME_RE.test(username.trim())) {
+    return "Username: 2 to 30 letters, numbers, - or _";
+  }
+  if (typeof password !== "string" || password.length < MIN_PASSWORD || password.length > 200) {
+    return `Password: at least ${MIN_PASSWORD} characters`;
+  }
+  return { username: username.trim(), password };
+}
+
+workoutRouter.post("/api/register", (req, res) => {
+  const given = credentials(req.body);
+  if (typeof given === "string") {
+    res.status(400).json({ error: given });
+    return;
+  }
+  const user = createUser(given.username, given.password);
+  if (!user) {
+    res.status(409).json({ error: "That username is taken" });
+    return;
+  }
+  startLogin(res, user);
+  res.json({ user });
+});
+
+workoutRouter.post("/api/login", (req, res) => {
+  const { username, password } = req.body ?? {};
+  if (typeof username !== "string" || typeof password !== "string") {
+    res.status(400).json({ error: "Username and password, please" });
+    return;
+  }
+  if (tooManyFailures(username.trim())) {
+    res.status(429).json({ error: "Too many tries. Wait 15 minutes." });
+    return;
+  }
+  const user = checkPassword(username.trim(), password);
+  if (!user) {
+    res.status(401).json({ error: "Wrong username or password" });
+    return;
+  }
+  startLogin(res, user);
+  res.json({ user });
+});
+
+workoutRouter.post("/api/logout", (req, res) => {
+  endLogin(res, loginToken(req.headers.cookie));
+  res.json({ success: true });
+});
+
+// Who's logged in on this device (user is null when no one is)
+workoutRouter.get("/api/me", (req, res) => {
+  res.json({ user: cookieUser(req.headers.cookie) });
+});
+
+// Setting a password from a one-time link
+workoutRouter.get("/api/setup/:token", (req, res) => {
+  const user = setupLinkUser(req.params.token);
+  if (!user) {
+    res.status(404).json({ error: "This link has expired or been used" });
+    return;
+  }
+  res.json({ username: user.username });
+});
+
+workoutRouter.post("/api/setup/:token", (req, res) => {
+  const { password } = req.body ?? {};
+  if (typeof password !== "string" || password.length < MIN_PASSWORD || password.length > 200) {
+    res.status(400).json({ error: `Password: at least ${MIN_PASSWORD} characters` });
+    return;
+  }
+  const user = useSetupLink(req.params.token, password);
+  if (!user) {
+    res.status(404).json({ error: "This link has expired or been used" });
+    return;
+  }
+  startLogin(res, user);
+  res.json({ user });
+});
+
+// Admin only: a setup link for a user, creating the account (with no password) if needed
+workoutRouter.post("/api/admin/setup-link", (req, res) => {
+  if (!hasAdminToken(req.headers.authorization)) {
+    res.status(401).json({ error: "Wrong or missing token" });
+    return;
+  }
+  const { username } = req.body ?? {};
+  if (typeof username !== "string" || !USERNAME_RE.test(username)) {
+    res.status(400).json({ error: "username is required" });
+    return;
+  }
+  const user = findUser(username) ?? createUser(username, null)!;
+  res.json({ username: user.username, path: `/workout/#setup-${createSetupLink(user)}` });
+});
+
+workoutRouter.use("/api", requireUser);
 
 function isPositiveInt(v: unknown): v is number {
   return Number.isInteger(v) && (v as number) > 0;
@@ -95,11 +211,11 @@ function isName(v: unknown): v is string {
 }
 
 workoutRouter.get("/api/exercises", (_req, res) => {
-  res.json({ exercises: listExercises() });
+  res.json({ exercises: listExercises(U(res)) });
 });
 
 // Full replace: every field is required so a rename can't silently reset the switches
-workoutRouter.put("/api/exercises/:id", requireAdmin, (req, res) => {
+workoutRouter.put("/api/exercises/:id", (req, res) => {
   const { id } = req.params;
   const { name, weighted, timed, toFailure, restSeconds } = req.body ?? {};
   if (restSeconds !== undefined && restSeconds !== null && !(Number.isInteger(restSeconds) && restSeconds >= 0 && restSeconds <= 600)) {
@@ -119,10 +235,10 @@ workoutRouter.put("/api/exercises/:id", requireAdmin, (req, res) => {
     return;
   }
   const exercise: Exercise = { id, name: name.trim(), weighted, timed, toFailure };
-  saveExercise(exercise);
+  saveExercise(U(res), exercise);
   // Left alone unless given; null goes back to the sequence's rest
-  if (restSeconds !== undefined) setExerciseRest(id, restSeconds);
-  res.json({ exercise, restSeconds: listExercises().find((e) => e.id === id)?.restSeconds ?? null });
+  if (restSeconds !== undefined) setExerciseRest(U(res), id, restSeconds);
+  res.json({ exercise, restSeconds: listExercises(U(res)).find((e) => e.id === id)?.restSeconds ?? null });
 });
 
 // --- Ladders ---
@@ -169,11 +285,11 @@ function parseRung(raw: unknown, index: number): Rung | string {
 }
 
 workoutRouter.get("/api/ladders", (_req, res) => {
-  res.json({ ladders: listLadders() });
+  res.json({ ladders: listLadders(U(res)) });
 });
 
 // Replaces the ladder's name, side bias and rungs; the current rung stays put
-workoutRouter.put("/api/ladders/:id", requireAdmin, (req, res) => {
+workoutRouter.put("/api/ladders/:id", (req, res) => {
   const { id } = req.params;
   const { name, extraSide, rungs } = req.body ?? {};
   if (!SLUG_RE.test(id)) {
@@ -201,33 +317,33 @@ workoutRouter.put("/api/ladders/:id", requireAdmin, (req, res) => {
     }
     parsed.push(rung);
   }
-  const unknown = unknownExercises(parsed.map((r) => r.exerciseId));
+  const unknown = unknownExercises(U(res), parsed.map((r) => r.exerciseId));
   if (unknown.length) {
     res.status(400).json({ error: `Unknown exercises (create them first): ${unknown.join(", ")}` });
     return;
   }
   const ladder: Ladder = { id, name: name.trim(), rungs: parsed };
   if (extraSide) ladder.extraSide = extraSide;
-  saveLadder(ladder);
-  res.json({ ladder: getLadder(id) });
+  saveLadder(U(res), ladder);
+  res.json({ ladder: getLadder(U(res), id) });
 });
 
 // Moving up or down a rung is done from the app, so it's open like logging
 workoutRouter.put("/api/ladders/:id/rung", (req, res) => {
   const { rung } = req.body ?? {};
-  if (!Number.isInteger(rung) || !setLadderRung(req.params.id, rung)) {
+  if (!Number.isInteger(rung) || !setLadderRung(U(res), req.params.id, rung)) {
     res.status(400).json({ error: "No such rung on that ladder" });
     return;
   }
-  res.json({ ladder: getLadder(req.params.id) });
+  res.json({ ladder: getLadder(U(res), req.params.id) });
 });
 
 // --- Sequences ---
 
 // How to do an exercise: a description and an ordered list of cues (full replace)
-workoutRouter.put("/api/exercises/:id/guide", requireAdmin, (req, res) => {
+workoutRouter.put("/api/exercises/:id/guide", (req, res) => {
   const { description, cues } = req.body ?? {};
-  if (unknownExercises([req.params.id]).length) {
+  if (unknownExercises(U(res), [req.params.id]).length) {
     res.status(404).json({ error: "Unknown exercise" });
     return;
   }
@@ -243,12 +359,12 @@ workoutRouter.put("/api/exercises/:id/guide", requireAdmin, (req, res) => {
     res.status(400).json({ error: "cues must be a list of non-empty text" });
     return;
   }
-  saveGuide(req.params.id, { description: description.trim(), cues: cues.map((c: string) => c.trim()) });
+  saveGuide(U(res), req.params.id, { description: description.trim(), cues: cues.map((c: string) => c.trim()) });
   res.json({ success: true });
 });
 
 workoutRouter.get("/api/sequences", (_req, res) => {
-  res.json({ sequences: listSequences() });
+  res.json({ sequences: listSequences(U(res)) });
 });
 
 function parseItem(raw: unknown, index: number): SequenceItem | string {
@@ -264,7 +380,7 @@ function parseItem(raw: unknown, index: number): SequenceItem | string {
 }
 
 // Replaces the sequence's name and whole slot list (and restores it if archived)
-workoutRouter.put("/api/sequences/:id", requireAdmin, (req, res) => {
+workoutRouter.put("/api/sequences/:id", (req, res) => {
   const { id } = req.params;
   const { name, items, position, restSeconds } = req.body ?? {};
   if (restSeconds !== undefined && !(Number.isInteger(restSeconds) && restSeconds >= 0 && restSeconds <= 600)) {
@@ -296,20 +412,20 @@ workoutRouter.put("/api/sequences/:id", requireAdmin, (req, res) => {
     }
     parsed.push(item);
   }
-  const unknown = unknownLadders(parsed.map((i) => i.ladderId));
+  const unknown = unknownLadders(U(res), parsed.map((i) => i.ladderId));
   if (unknown.length) {
     res.status(400).json({ error: `Unknown ladders (create them first): ${unknown.join(", ")}` });
     return;
   }
   const sequence: Sequence = { id, name: name.trim(), items: parsed };
-  saveSequence(sequence, position);
-  if (restSeconds !== undefined) setRestSeconds(id, restSeconds);
-  res.json({ sequence: getSequence(id), restSeconds: getRestSeconds(id) });
+  saveSequence(U(res), sequence, position);
+  if (restSeconds !== undefined) setRestSeconds(U(res), id, restSeconds);
+  res.json({ sequence: getSequence(U(res), id), restSeconds: getRestSeconds(U(res), id) });
 });
 
 // Archives rather than deletes, so past sessions keep a real sequence behind them
-workoutRouter.delete("/api/sequences/:id", requireAdmin, (req, res) => {
-  if (!archiveSequence(req.params.id)) {
+workoutRouter.delete("/api/sequences/:id", (req, res) => {
+  if (!archiveSequence(U(res), req.params.id)) {
     res.status(404).json({ error: "Unknown sequence" });
     return;
   }
@@ -319,13 +435,13 @@ workoutRouter.delete("/api/sequences/:id", requireAdmin, (req, res) => {
 // --- Sessions ---
 
 workoutRouter.get("/api/sessions", (_req, res) => {
-  res.json({ sessions: listSessions() });
+  res.json({ sessions: listSessions(U(res)) });
 });
 
 // Opens the existing session for that sequence and date, or starts one
 workoutRouter.post("/api/sessions", (req, res) => {
   const { sequenceId, date } = req.body;
-  const sequence = typeof sequenceId === "string" ? getSequence(sequenceId) : null;
+  const sequence = typeof sequenceId === "string" ? getSequence(U(res), sequenceId) : null;
   if (!sequence) {
     res.status(404).json({ error: "Unknown sequence" });
     return;
@@ -334,29 +450,29 @@ workoutRouter.post("/api/sessions", (req, res) => {
     res.status(400).json({ error: "date must be YYYY-MM-DD" });
     return;
   }
-  const id = findSession(sequence.id, date) ?? createSession(sequence, date);
-  res.json({ session: getSession(id) });
+  const id = findSession(U(res), sequence.id, date) ?? createSession(U(res), sequence, date);
+  res.json({ session: getSession(U(res), id) });
 });
 
 workoutRouter.get("/api/sessions/:id", (req, res) => {
-  const session = getSession(Number(req.params.id));
+  const session = getSession(U(res), Number(req.params.id));
   if (!session) {
     res.status(404).json({ error: "Session not found" });
     return;
   }
-  res.json({ session: { ...session, rest_seconds: getRestSeconds(session.sequence_id) } });
+  res.json({ session: { ...session, rest_seconds: getRestSeconds(U(res), session.sequence_id) } });
 });
 
 // Every note written before this session: on one of its exercises, or for its sequence
 workoutRouter.get("/api/sessions/:id/past-notes", (req, res) => {
-  const session = getSession(Number(req.params.id));
+  const session = getSession(U(res), Number(req.params.id));
   if (!session) {
     res.status(404).json({ error: "Session not found" });
     return;
   }
   const itemId = req.query.item;
   if (itemId === undefined) {
-    res.json({ notes: pastNotes("sequence", session.sequence_id, session) });
+    res.json({ notes: pastNotes(U(res), "sequence", session.sequence_id, session) });
     return;
   }
   const item = session.items.find((i) => i.id === Number(itemId));
@@ -364,7 +480,7 @@ workoutRouter.get("/api/sessions/:id/past-notes", (req, res) => {
     res.status(404).json({ error: "Exercise not found" });
     return;
   }
-  res.json({ notes: item.exercise_id ? pastNotes("exercise", item.exercise_id, session) : [] });
+  res.json({ notes: item.exercise_id ? pastNotes(U(res), "exercise", item.exercise_id, session) : [] });
 });
 
 workoutRouter.patch("/api/sessions/:id/items/:itemId", (req, res) => {
@@ -412,7 +528,7 @@ workoutRouter.patch("/api/sessions/:id/items/:itemId", (req, res) => {
     }
     update.notes = notes;
   }
-  const found = updateSessionItem(Number(req.params.id), Number(req.params.itemId), update);
+  const found = updateSessionItem(U(res), Number(req.params.id), Number(req.params.itemId), update);
   if (!found) {
     res.status(404).json({ error: "Exercise not found" });
     return;
@@ -427,7 +543,7 @@ workoutRouter.put("/api/sessions/:id/items/:itemId/sets/:set", (req, res) => {
     res.status(400).json({ error: "reps must be a whole number or null" });
     return;
   }
-  const setsDone = setSessionSetReps(
+  const setsDone = setSessionSetReps(U(res), 
     Number(req.params.id),
     Number(req.params.itemId),
     Number(req.params.set),
@@ -468,17 +584,17 @@ workoutRouter.patch("/api/sessions/:id", (req, res) => {
   }
   const found =
     Object.entries(ratings).every(
-      ([field, value]) => value === undefined || setSessionRating(id, field as keyof typeof ratings, value)
+      ([field, value]) => value === undefined || setSessionRating(U(res), id, field as keyof typeof ratings, value)
     ) &&
-    (notes === undefined || updateSessionNotes(id, notes)) &&
-    (finished === undefined || setSessionFinished(id, finished)) &&
-    (word === undefined || setSessionWord(id, word === null ? null : word.trim()));
+    (notes === undefined || updateSessionNotes(U(res), id, notes)) &&
+    (finished === undefined || setSessionFinished(U(res), id, finished)) &&
+    (word === undefined || setSessionWord(U(res), id, word === null ? null : word.trim()));
   if (!found) {
     res.status(404).json({ error: "Session not found" });
     return;
   }
   // Finishing can move ladders up a rung
-  res.json({ success: true, promotions: finished === true ? promoteLadders(id) : [] });
+  res.json({ success: true, promotions: finished === true ? promoteLadders(U(res), id) : [] });
 });
 
 // --- Pain reports ---
@@ -486,7 +602,7 @@ workoutRouter.patch("/api/sessions/:id", (req, res) => {
 
 workoutRouter.get("/api/pain", (req, res) => {
   const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 200);
-  res.json({ areas: listPainAreas(), reports: listPainReports(limit) });
+  res.json({ areas: listPainAreas(U(res)), reports: listPainReports(U(res), limit) });
 });
 
 workoutRouter.post("/api/pain/areas", (req, res) => {
@@ -495,7 +611,7 @@ workoutRouter.post("/api/pain/areas", (req, res) => {
     res.status(400).json({ error: "name must be 1 to 40 characters" });
     return;
   }
-  res.json({ area: addPainArea(name.trim()) });
+  res.json({ area: addPainArea(U(res), name.trim()) });
 });
 
 workoutRouter.post("/api/pain", (req, res) => {
@@ -512,22 +628,22 @@ workoutRouter.post("/api/pain", (req, res) => {
     res.status(400).json({ error: "note must be short text" });
     return;
   }
-  const id = typeof areaId === "string" ? addPainReport(areaId, date, intensity ?? null, (note ?? "").trim()) : null;
+  const id = typeof areaId === "string" ? addPainReport(U(res), areaId, date, intensity ?? null, (note ?? "").trim()) : null;
   if (id === null) {
     res.status(400).json({ error: "Unknown body part" });
     return;
   }
-  res.json({ id, reports: listPainReports() });
+  res.json({ id, reports: listPainReports(U(res)) });
 });
 
 workoutRouter.delete("/api/pain/:id", (req, res) => {
-  deletePainReport(Number(req.params.id));
-  res.json({ reports: listPainReports() });
+  deletePainReport(U(res), Number(req.params.id));
+  res.json({ reports: listPainReports(U(res)) });
 });
 
 // --- Week ---
 
-function parsePlanItems(raw: unknown, where: string): PlanItem[] | string {
+function parsePlanItems(uid: number, raw: unknown, where: string): PlanItem[] | string {
   if (!Array.isArray(raw)) return `${where} must be a list`;
   const items: PlanItem[] = [];
   for (const [i, entry] of raw.entries()) {
@@ -536,7 +652,7 @@ function parsePlanItems(raw: unknown, where: string): PlanItem[] | string {
     if (optional !== undefined && typeof optional !== "boolean") return `${where}[${i}].optional must be true or false`;
     items.push(optional ? { sequenceId, optional: true } : { sequenceId });
   }
-  const unknown = unknownSequences(items.map((i) => i.sequenceId));
+  const unknown = unknownSequences(uid, items.map((i) => i.sequenceId));
   if (unknown.length) return `Unknown sequences: ${unknown.join(", ")}`;
   return items;
 }
@@ -561,30 +677,25 @@ workoutRouter.get("/api/week", (req, res) => {
   }
   const start = typeof req.query.start === "string" ? req.query.start : addDays(weekStart(today), offset * 7);
   const end = addDays(start, 6);
-  const names = new Map(
-    (workoutDb.prepare("SELECT id, name FROM sequences").all() as { id: string; name: string }[]).map((r) => [
-      r.id,
-      r.name,
-    ])
-  );
+  const names = sequenceNames(U(res));
   res.json({
     week: buildWeek({
       today,
       start,
-      schedule: getSchedule(),
-      dayPlans: getDayPlans(start, end),
-      sessions: listSessionsBetween(start, end),
+      schedule: getSchedule(U(res)),
+      dayPlans: getDayPlans(U(res), start, end),
+      sessions: listSessionsBetween(U(res), start, end),
       names,
     }),
   });
 });
 
 workoutRouter.get("/api/schedule", (_req, res) => {
-  res.json({ schedule: getSchedule() });
+  res.json({ schedule: getSchedule(U(res)) });
 });
 
 // The weekly schedule (Monday first) and busy-week minimums
-workoutRouter.put("/api/schedule", requireAdmin, (req, res) => {
+workoutRouter.put("/api/schedule", (req, res) => {
   const { days, minimums } = req.body ?? {};
   if (!Array.isArray(days) || days.length !== 7) {
     res.status(400).json({ error: "days must be a list of 7, Monday first" });
@@ -592,7 +703,7 @@ workoutRouter.put("/api/schedule", requireAdmin, (req, res) => {
   }
   const parsedDays: PlanItem[][] = [];
   for (const [d, raw] of days.entries()) {
-    const items = parsePlanItems(raw, `days[${d}]`);
+    const items = parsePlanItems(U(res), raw, `days[${d}]`);
     if (typeof items === "string") {
       res.status(400).json({ error: items });
       return;
@@ -607,13 +718,13 @@ workoutRouter.put("/api/schedule", requireAdmin, (req, res) => {
     }
     parsedMinimums.push({ sequenceId, perWeek: perWeek as number });
   }
-  const unknown = unknownSequences(parsedMinimums.map((m) => m.sequenceId));
+  const unknown = unknownSequences(U(res), parsedMinimums.map((m) => m.sequenceId));
   if (unknown.length) {
     res.status(400).json({ error: `Unknown sequences: ${unknown.join(", ")}` });
     return;
   }
-  saveSchedule({ days: parsedDays, minimums: parsedMinimums });
-  res.json({ schedule: getSchedule() });
+  saveSchedule(U(res), { days: parsedDays, minimums: parsedMinimums });
+  res.json({ schedule: getSchedule(U(res)) });
 });
 
 // Changing a day is done from the app, so these are open like logging.
@@ -624,18 +735,18 @@ workoutRouter.put("/api/days/:date", (req, res) => {
     res.status(400).json({ error: "date must be YYYY-MM-DD" });
     return;
   }
-  const items = parsePlanItems(req.body?.items, "items");
+  const items = parsePlanItems(U(res), req.body?.items, "items");
   if (typeof items === "string") {
     res.status(400).json({ error: items });
     return;
   }
-  setDayPlan(date, items);
+  setDayPlan(U(res), date, items);
   res.json({ success: true });
 });
 
 // Back to the schedule
 workoutRouter.delete("/api/days/:date", (req, res) => {
-  resetDayPlan(req.params.date);
+  resetDayPlan(U(res), req.params.date);
   res.json({ success: true });
 });
 
@@ -645,7 +756,7 @@ workoutRouter.post("/api/days/move", (req, res) => {
     res.status(400).json({ error: "from and to must be YYYY-MM-DD" });
     return;
   }
-  if (typeof sequenceId !== "string" || !movePlannedSession(from, to, sequenceId)) {
+  if (typeof sequenceId !== "string" || !movePlannedSession(U(res), from, to, sequenceId)) {
     res.status(400).json({ error: "That session isn't planned on that day" });
     return;
   }
@@ -653,6 +764,24 @@ workoutRouter.post("/api/days/move", (req, res) => {
 });
 
 workoutRouter.delete("/api/sessions/:id", (req, res) => {
-  deleteSession(Number(req.params.id));
+  if (!deleteSession(U(res), Number(req.params.id))) {
+    res.status(404).json({ error: "Session not found" });
+    return;
+  }
   res.json({ success: true });
+});
+
+// --- Shared calendar ---
+// Everyone's finished workouts (who, what, how long) between two dates, at most ~2 months
+workoutRouter.get("/api/crew", (req, res) => {
+  const { from, to } = req.query;
+  if (typeof from !== "string" || !DATE_RE.test(from) || typeof to !== "string" || !DATE_RE.test(to) || from > to) {
+    res.status(400).json({ error: "from and to must be YYYY-MM-DD" });
+    return;
+  }
+  if (addDays(from, 62) < to) {
+    res.status(400).json({ error: "At most about two months at a time" });
+    return;
+  }
+  res.json({ me: U(res), users: listUsers(), sessions: crewSessions(from, to) });
 });
