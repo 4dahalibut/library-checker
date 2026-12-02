@@ -1938,8 +1938,14 @@ function stopRest(): void {
   restTimer.classList.remove("go");
 }
 
+/** Phones can suspend audio between sounds; wake it before each one */
+function wakeAudio(): void {
+  if (audio && audio.state !== "running") void audio.resume().catch(() => {});
+}
+
 function beep(times = 2): void {
   if (!audio) return;
+  wakeAudio();
   const now = audio.currentTime;
   Array.from({ length: times }, (_, i) => i * 0.25).forEach((offset) => {
     const osc = audio!.createOscillator();
@@ -2014,6 +2020,7 @@ type Mark = "five" | "ten" | "thirty" | "minute";
 
 function tone(freq: number, at: number, length: number, volume = 0.22): void {
   if (!audio) return;
+  wakeAudio();
   const osc = audio.createOscillator();
   const gain = audio.createGain();
   osc.type = "sine";
@@ -2033,6 +2040,14 @@ function markSound(mark: Mark): void {
   if (mark === "ten") [0, 0.12].forEach((o) => tone(1320, t + o, 0.05, 0.18));
   if (mark === "thirty") [660, 990].forEach((f, i) => tone(f, t + i * 0.14, 0.12));
   if (mark === "minute") [523, 659, 784].forEach((f, i) => tone(f, t + i * 0.16, 0.22));
+}
+
+/** The last hold of the last set: a rising four-note chime, unlike any other timer sound */
+function doneChime(): void {
+  if (!audio) return;
+  const t = audio.currentTime;
+  [784, 988, 1175, 1568].forEach((f, i) => tone(f, t + i * 0.11, i === 3 ? 0.45 : 0.14, 0.3));
+  navigator.vibrate?.([120, 60, 120]);
 }
 
 function markFor(second: number): Mark {
@@ -2305,10 +2320,11 @@ function openHoldPanel(item: SessionItem, session: Session, applySets: (n: numbe
             else finishCountdown();
             continue;
           }
-          // The last hold of the set just ended
-          beep(2);
+          // The last hold of the set just ended; the very last one gets the done chime
           applySets(Math.min(item.sets_done + 1, totalSets(item)));
           renderSets();
+          if (allDone()) doneChime();
+          else beep(2);
           const rest = handsFree ? restBetween : superset ? 0 : itemRest;
           if (allDone() || rest <= 0) {
             finishCountdown();
