@@ -1107,34 +1107,49 @@ function rungChip(item: SequenceItem): string {
   return `<button class="rung-chip ladder-open" data-ladder="${escapeHtml(item.ladderId)}">Rung ${item.rung}/${item.rungCount} ▸</button>`;
 }
 
-function openLadderSheet(ladder: Ladder, exercises: Exercise[], onChange: () => void): void {
+/**
+ * The rungs of a ladder to pick from. By default picking sets the ladder's rung; during a
+ * workout, `choose` swaps the exercise in place instead and `current` is the one being done.
+ */
+function openLadderSheet(
+  ladder: Ladder,
+  exercises: Exercise[],
+  onChange: () => void,
+  during?: { current: number; choose: (rung: number) => Promise<unknown> }
+): void {
   const nameOf = (id: string) => exercises.find((e) => e.id === id)?.name ?? id;
+  const current = during?.current ?? ladder.currentRung;
   const rows = ladder.rungs
     .map((r, i) => {
       const n = i + 1;
       return `
-      <button class="rung-option${n === ladder.currentRung ? " current" : ""}" data-rung="${n}">
+      <button class="rung-option${n === current ? " current" : ""}" data-rung="${n}">
         <span class="rung-number">${n}</span>
         <span class="rung-body">
           <span class="rung-name">${escapeHtml(nameOf(r.exerciseId))}</span>
           <span class="rung-target">${rungTarget(r, { extraSide: ladder.extraSide })}</span>
-          ${n === ladder.currentRung ? `<span class="rung-note">current</span>` : ""}
+          ${n === current ? `<span class="rung-note">${during ? "doing now" : "current"}</span>` : ""}
         </span>
       </button>`;
     })
     .join("");
   openSheet(
     `${ladder.name} ladder`,
-    `<p class="sheet-label">Move up when you hit the top of the range two sessions in a row with good position.</p>
+    `<p class="sheet-label">${
+      during
+        ? "Switch what you're doing right now. Sets you've ticked stay ticked, and it becomes your rung for next time."
+        : "Move up when you hit the top of the range two sessions in a row with good position."
+    }</p>
      <div class="rungs">${rows}</div>`,
     (sheet, close) => {
       sheet.querySelectorAll<HTMLButtonElement>("[data-rung]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const rung = Number(btn.dataset.rung);
-          if (rung === ladder.currentRung) return close();
+          if (rung === current) return close();
           btn.disabled = true;
           try {
-            await api(`/ladders/${ladder.id}/rung`, { method: "PUT", body: JSON.stringify({ rung }) });
+            if (during) await during.choose(rung);
+            else await api(`/ladders/${ladder.id}/rung`, { method: "PUT", body: JSON.stringify({ rung }) });
             close();
             onChange();
           } catch {
@@ -1370,7 +1385,9 @@ function renderHitTop(item: SessionItem, ladders: Map<string, Ladder>): string {
 function ladderChip(item: SessionItem, ladders: Map<string, Ladder>): string {
   const ladder = item.ladder_id ? ladders.get(item.ladder_id) : undefined;
   if (!ladder || ladder.rungs.length < 2 || item.rung === null) return "";
-  return `<span class="rung-chip">Rung ${item.rung}/${ladder.rungs.length}</span>`;
+  return `<button class="rung-chip item-rung" data-item="${item.id}" aria-label="Change rung (now ${item.rung} of ${
+    ladder.rungs.length
+  })">Rung ${item.rung}/${ladder.rungs.length} ▸</button>`;
 }
 
 function renderItem(item: SessionItem, ladders: Map<string, Ladder>): string {
@@ -1509,6 +1526,36 @@ async function renderSession(id: number): Promise<void> {
   `;
   updateProgress(session);
   bindPastNotes(session);
+
+  // Changing rung mid-workout swaps that exercise in place
+  app.querySelectorAll<HTMLButtonElement>(".item-rung").forEach((chip) => {
+    chip.addEventListener("click", async () => {
+      const item = session.items.find((i) => i.id === Number(chip.dataset.item));
+      const ladder = item?.ladder_id ? ladders.get(item.ladder_id) : undefined;
+      if (!item || !ladder || item.rung === null) return;
+      chip.disabled = true;
+      try {
+        const { exercises } = await api<{ exercises: Exercise[] }>("/exercises");
+        openLadderSheet(
+          ladder,
+          exercises,
+          async () => {
+            const y = scrollY;
+            await renderSession(session.id);
+            scrollTo(0, y);
+          },
+          {
+            current: item.rung,
+            choose: (rung) =>
+              api(`/sessions/${session.id}/items/${item.id}/rung`, { method: "PUT", body: JSON.stringify({ rung }) }),
+          }
+        );
+      } catch {
+        alert("Couldn't load the ladder. Check your connection.");
+      }
+      chip.disabled = false;
+    });
+  });
 
   const bindFinish = () => {
     // Finish asks for a word to sum the session up, then heads home

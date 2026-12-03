@@ -1360,6 +1360,21 @@ export function findSession(uid: number, sequenceId: string, date: string): numb
   return row?.id ?? null;
 }
 
+/** What was entered the last time this exercise was done, in any of the user's sequences */
+function lastEntered(uid: number, column: "weight" | "seconds", exerciseId: string, excludeSessionId: number | bigint): number | null {
+  return (
+    (
+      workoutDb
+        .prepare(
+          `SELECT i.${column} AS value FROM session_items i JOIN sessions s ON s.id = i.session_id
+           WHERE s.user_id = ? AND i.exercise_id = ? AND i.${column} IS NOT NULL AND s.id != ?
+           ORDER BY s.date DESC, s.id DESC LIMIT 1`
+        )
+        .get(uid, exerciseId, excludeSessionId) as { value: number } | undefined
+    )?.value ?? null
+  );
+}
+
 export const createSession = workoutDb.transaction((uid: number, sequence: ResolvedSequence, date: string): number => {
   const { lastInsertRowid } = workoutDb
     .prepare("INSERT INTO sessions (user_id, sequence_id, sequence_name, date) VALUES (?, ?, ?, ?)")
@@ -1374,16 +1389,7 @@ export const createSession = workoutDb.transaction((uid: number, sequence: Resol
         @weighted, @timed, @to_failure, @last_weight, @last_seconds)`
   );
   // Start from what was entered the last time this exercise was done, in any sequence
-  const last = (column: "weight" | "seconds", exerciseId: string): number | null =>
-    (
-      workoutDb
-        .prepare(
-          `SELECT i.${column} AS value FROM session_items i JOIN sessions s ON s.id = i.session_id
-           WHERE s.user_id = ? AND i.exercise_id = ? AND i.${column} IS NOT NULL AND s.id != ?
-           ORDER BY s.date DESC, s.id DESC LIMIT 1`
-        )
-        .get(uid, exerciseId, lastInsertRowid) as { value: number } | undefined
-    )?.value ?? null;
+  const last = (column: "weight" | "seconds", exerciseId: string) => lastEntered(uid, column, exerciseId, lastInsertRowid);
   sequence.items.forEach((item, position) => {
     insertItem.run({
       session_id: lastInsertRowid,
@@ -1412,6 +1418,81 @@ export const createSession = workoutDb.transaction((uid: number, sequence: Resol
   });
   return Number(lastInsertRowid);
 });
+
+/**
+ * Switches one exercise in a session to another rung of its ladder, mid-workout: new
+ * exercise and targets, ticked sets kept (up to the new count), and the ladder moves to
+ * that rung for next time. False if it isn't the user's or the rung doesn't exist.
+ */
+export const switchItemRung = workoutDb.transaction(
+  (uid: number, sessionId: number, itemId: number, rung: number): boolean => {
+    if (!ownsSession(uid, sessionId)) return false;
+    const item = workoutDb
+      .prepare("SELECT ladder_id, exercise_id, weight, seconds FROM session_items WHERE id = ? AND session_id = ?")
+      .get(itemId, sessionId) as
+      | { ladder_id: string | null; exercise_id: string | null; weight: number | null; seconds: number | null }
+      | undefined;
+    if (!item?.ladder_id) return false;
+    const r = workoutDb
+      .prepare(
+        `SELECT r.*, e.name, e.weighted, e.timed, e.to_failure, l.extra_side
+         FROM ladder_rungs r
+         JOIN ladders l ON l.user_id = r.user_id AND l.id = r.ladder_id
+         JOIN exercises e ON e.user_id = r.user_id AND e.id = r.exercise_id
+         WHERE r.user_id = ? AND r.ladder_id = ? AND r.rung = ?`
+      )
+      .get(uid, item.ladder_id, rung) as
+      | (RungRow & { name: string; weighted: number; timed: number; to_failure: number; extra_side: Side | null })
+      | undefined;
+    if (!r) return false;
+    const sameExercise = r.exercise_id === item.exercise_id;
+    const sets = totalSets({ target_sets: r.sets, extra_side: r.extra_side });
+    // Reps logged per set belong to the exercise they were done on
+    if (sameExercise) {
+      workoutDb.prepare("DELETE FROM session_sets WHERE session_item_id = ? AND set_number > ?").run(itemId, sets);
+    } else {
+      workoutDb.prepare("DELETE FROM session_sets WHERE session_item_id = ?").run(itemId);
+    }
+    const logged = (
+      workoutDb.prepare("SELECT COUNT(*) AS n FROM session_sets WHERE session_item_id = ?").get(itemId) as { n: number }
+    ).n;
+    workoutDb
+      .prepare(
+        `UPDATE session_items SET name = @name, cue = @cue, rung = @rung, exercise_id = @exercise_id,
+           weighted = @weighted, timed = @timed, to_failure = @to_failure, target_sets = @sets, target_reps = @reps,
+           target_reps_max = @reps_max, target_seconds = @seconds, target_seconds_max = @seconds_max,
+           target_weight = @target_weight, unit = @unit, per_side = @per_side, extra_side = @extra_side,
+           sets_done = CASE WHEN @to_failure THEN @logged ELSE MIN(sets_done, @total) END,
+           hit_top = 0, weight = @weight, seconds = @entered_seconds
+         WHERE id = @id`
+      )
+      .run({
+        id: itemId,
+        name: r.name,
+        cue: r.cue,
+        rung,
+        exercise_id: r.exercise_id,
+        weighted: r.weighted,
+        timed: r.timed,
+        to_failure: r.to_failure,
+        sets: r.sets,
+        reps: r.reps,
+        reps_max: r.reps_max,
+        seconds: r.seconds,
+        seconds_max: r.seconds_max,
+        target_weight: r.weight,
+        unit: r.unit,
+        per_side: r.per_side,
+        extra_side: r.extra_side,
+        logged,
+        total: sets,
+        weight: !r.weighted ? null : sameExercise ? item.weight : lastEntered(uid, "weight", r.exercise_id, sessionId),
+        entered_seconds: !r.timed ? null : sameExercise ? item.seconds : lastEntered(uid, "seconds", r.exercise_id, sessionId),
+      });
+    setLadderRung(uid, item.ladder_id, rung);
+    return true;
+  }
+);
 
 export interface ItemUpdate {
   hit_top?: number;

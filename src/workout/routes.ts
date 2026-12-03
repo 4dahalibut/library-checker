@@ -44,6 +44,7 @@ import {
   findSession,
   createSession,
   updateSessionItem,
+  switchItemRung,
   updateSessionNotes,
   deleteSession,
   sequenceNames,
@@ -534,6 +535,16 @@ workoutRouter.patch("/api/sessions/:id/items/:itemId", (req, res) => {
     return;
   }
   res.json({ success: true });
+});
+
+// Switch an exercise to another rung of its ladder mid-workout (and make it the rung from now on)
+workoutRouter.put("/api/sessions/:id/items/:itemId/rung", (req, res) => {
+  const { rung } = req.body ?? {};
+  if (!Number.isInteger(rung) || !switchItemRung(U(res), Number(req.params.id), Number(req.params.itemId), rung)) {
+    res.status(404).json({ error: "No such rung for that exercise" });
+    return;
+  }
+  res.json({ session: getSession(U(res), Number(req.params.id)) });
 });
 
 // Reps reached on one set of a to-failure exercise; null clears it
