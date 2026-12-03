@@ -1102,6 +1102,30 @@ function openDaySheet(day: WeekDay, sequences: Sequence[]): void {
 // --- Sequence preview ---
 
 /** On the preview, the rung chip opens the ladder so you can pick today's rung */
+/**
+ * Runs of consecutive superset exercises (A1, A2, ...) grouped by their letter; everything
+ * else stands alone. A lone A1 isn't a superset.
+ */
+function groupSupersets<T extends { label?: string | null }>(items: T[]): { letter: string | null; items: T[] }[] {
+  const groups: { letter: string | null; items: T[] }[] = [];
+  for (const item of items) {
+    const letter = (item.label ?? "").match(/^([A-Z])\d$/)?.[1] ?? null;
+    const last = groups[groups.length - 1];
+    if (letter && last?.letter === letter) last.items.push(item);
+    else groups.push({ letter, items: [item] });
+  }
+  return groups.flatMap((g) => (g.letter && g.items.length < 2 ? g.items.map((i) => ({ letter: null, items: [i] })) : [g]));
+}
+
+/** "Superset A · A1 → A2, then rest" */
+function supersetHead(letter: string, items: { label?: string | null }[]): string {
+  return `
+    <div class="superset-head">
+      <span class="superset-tag">Superset ${letter}</span>
+      <span class="superset-how">${items.map((i) => escapeHtml(i.label ?? "")).join(" → ")}, then rest. Repeat.</span>
+    </div>`;
+}
+
 function rungChip(item: SequenceItem): string {
   if (item.rungCount < 2) return "";
   return `<button class="rung-chip ladder-open" data-ladder="${escapeHtml(item.ladderId)}">Rung ${item.rung}/${item.rungCount} ▸</button>`;
@@ -1177,17 +1201,23 @@ async function renderPreview(sequenceId: string): Promise<void> {
     return;
   }
 
-  const rows = sequence.items
-    .map((item) => {
-      const target = rungTarget(item, item);
-      return `
+  const row = (item: SequenceItem) => {
+    const target = rungTarget(item, item);
+    return `
       <li class="preview-item">
         ${item.label ? `<span class="label-tag">${escapeHtml(item.label)}</span>` : ""}
         <span class="preview-name">${escapeHtml(item.name)}</span>
         ${target ? `<span class="target">${target}</span>` : ""}
         ${rungChip(item)}
       </li>`;
-    })
+  };
+  // Supersets sit together under one bracket
+  const rows = groupSupersets(sequence.items)
+    .map((g) =>
+      g.letter
+        ? `<li class="preview-superset">${supersetHead(g.letter, g.items)}<ol>${g.items.map(row).join("")}</ol></li>`
+        : g.items.map(row).join("")
+    )
     .join("");
 
   app.innerHTML = `
@@ -1515,7 +1545,15 @@ async function renderSession(id: number): Promise<void> {
       <strong>That's a wrap!</strong>
       Jot down how it went, then hit Finish.
     </div>
-    <div class="exercises">${session.items.map((i) => renderItem(i, ladders)).join("")}</div>
+    <div class="exercises">${groupSupersets(session.items)
+      .map((g) =>
+        g.letter
+          ? `<section class="superset" aria-label="Superset ${g.letter}">${supersetHead(g.letter, g.items)}${g.items
+              .map((i) => renderItem(i, ladders))
+              .join("")}</section>`
+          : g.items.map((i) => renderItem(i, ladders)).join("")
+      )
+      .join("")}</div>
     <section class="session-notes">
       <h2>Session notes</h2>
       ${pastNote(`Last ${session.sequence_name}`, session.last_session_note)}
