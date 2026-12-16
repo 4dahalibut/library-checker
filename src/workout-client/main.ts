@@ -181,20 +181,259 @@ const app = document.getElementById("app")!;
 
 // --- API ---
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, {
-    ...init,
-    headers: { "Content-Type": "application/json" },
-  });
+// Reads give up after this long and fall back to what's saved on the phone; writes get
+// longer, and the save queue retries them anyway
+const READ_TIMEOUT_MS = 15000;
+const WRITE_TIMEOUT_MS = 20000;
+
+class HttpError extends Error {
+  constructor(readonly status: number) {
+    super(`${status}`);
+  }
+}
+
+const newRequestId = () =>
+  crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+
+/**
+ * One request to the API. GETs are saved on the phone as they arrive (see readCache).
+ * Writes carry an id so a retried one counts only once on the server.
+ */
+async function api<T>(path: string, init?: RequestInit & { requestId?: string; timeoutMs?: number }): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  const controller = new AbortController();
+  const timer = window.setTimeout(
+    () => controller.abort(),
+    init?.timeoutMs ?? (method === "GET" ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS)
+  );
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(method === "GET" ? {} : { "X-Request-Id": init?.requestId ?? newRequestId() }),
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   // Logged out (or the login expired): show the login screen, and leave the caller
   // waiting so its error handling doesn't paint over it
   if (res.status === 401 && path !== "/me") {
     me = null;
+    forgetMe();
     void route();
     return new Promise<T>(() => {});
   }
-  if (!res.ok) throw new Error(`${res.status}`);
-  return res.json();
+  if (!res.ok) throw new HttpError(res.status);
+  const data = (await res.json()) as T;
+  if (method === "GET") writeCache(path, data);
+  return data;
+}
+
+// --- Saved on the phone ---
+// Every screen draws from the last copy it saw, so the app opens instantly with or
+// without signal, then refreshes when the network answers. Kept per user.
+
+const CACHE_PREFIX = "workout-cache:";
+const cacheKey = (path: string) => `${CACHE_PREFIX}${me?.id ?? 0}:${path}`;
+
+function readCache<T>(path: string): T | null {
+  try {
+    const raw = localStorage.getItem(cacheKey(path));
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCache(path: string, data: unknown): void {
+  if (!me) return;
+  const value = JSON.stringify(data);
+  try {
+    localStorage.setItem(cacheKey(path), value);
+  } catch {
+    // Full: drop the other saved copies and try once more
+    clearCache(cacheKey(path));
+    try {
+      localStorage.setItem(cacheKey(path), value);
+    } catch {
+      /* the app still works, just without this copy */
+    }
+  }
+}
+
+/** Removes saved copies for the current user (all but `keep`) */
+function clearCache(keep?: string): void {
+  const prefix = `${CACHE_PREFIX}${me?.id ?? 0}:`;
+  try {
+    Object.keys(localStorage)
+      .filter((k) => k.startsWith(prefix) && k !== keep)
+      .forEach((k) => localStorage.removeItem(k));
+  } catch {
+    /* nothing to clear */
+  }
+}
+
+/** The network's answer, or the saved copy when the network fails or is too slow */
+async function apiOrCache<T>(path: string): Promise<T> {
+  try {
+    return await api<T>(path);
+  } catch (e) {
+    const saved = readCache<T>(path);
+    if (saved !== null) return saved;
+    throw e;
+  }
+}
+
+const sheetOpen = () => !!document.querySelector(".sheet-backdrop");
+
+/**
+ * Loads a screen's data and draws it. With a saved copy of everything, it draws at once
+ * and again when fresh data arrives (only if it changed and canRedraw says it's safe).
+ * Without one it shows Loading and waits. False if nothing could be drawn.
+ */
+async function loadScreen<T extends unknown[]>(
+  paths: string[],
+  draw: (data: T, redraw: boolean) => void,
+  opts: { stillHere: () => boolean; canRedraw?: () => boolean; saved?: (path: string) => unknown; quiet?: boolean }
+): Promise<boolean> {
+  const saved = paths.map((p) => readCache(p) ?? opts.saved?.(p) ?? null);
+  let drawn = false;
+  if (saved.every((v) => v !== null)) {
+    draw(saved as T, !!opts.quiet);
+    drawn = true;
+  } else if (!opts.quiet) {
+    app.innerHTML = `<p class="loading">Loading…</p>`;
+  }
+  try {
+    const fresh = await Promise.all(paths.map((p) => api(p)));
+    if (!opts.stillHere()) return true;
+    if (!drawn) draw(fresh as T, !!opts.quiet);
+    else if (JSON.stringify(fresh) !== JSON.stringify(saved) && (opts.canRedraw?.() ?? !sheetOpen())) {
+      draw(fresh as T, true);
+    }
+    return true;
+  } catch {
+    return drawn;
+  }
+}
+
+// --- Save queue ---
+// Every change is written to a queue on the phone first, then sent in order whenever
+// there's signal, so nothing is lost at a gym with bad reception or if the app is closed.
+
+interface QueuedWrite {
+  id: string;
+  method: string;
+  path: string;
+  body: Record<string, unknown> | null;
+}
+
+const outboxKey = () => `workout-outbox:${me?.id ?? 0}`;
+
+function readOutbox(): QueuedWrite[] {
+  try {
+    return JSON.parse(localStorage.getItem(outboxKey()) ?? "[]") as QueuedWrite[];
+  } catch {
+    return [];
+  }
+}
+
+function writeOutbox(queue: QueuedWrite[]): void {
+  try {
+    if (queue.length) localStorage.setItem(outboxKey(), JSON.stringify(queue));
+    else localStorage.removeItem(outboxKey());
+  } catch {
+    /* kept in memory for this visit */
+  }
+  outbox = queue;
+}
+
+let outbox: QueuedWrite[] = [];
+let flushing = false;
+let syncFailing = false;
+let retryTimer = 0;
+let retryDelay = 2000;
+
+/** Whether any queued change touches this path (or anything under it) */
+const pendingFor = (prefix: string) => outbox.some((w) => w.path === prefix || w.path.startsWith(`${prefix}/`));
+
+function enqueue(method: string, path: string, body: Record<string, unknown> | null, id = newRequestId()): void {
+  const queue = readOutbox();
+  const last = queue[queue.length - 1];
+  // Back-to-back edits of the same thing go out as one (not the one being sent right now)
+  if (last && last.method === method && last.path === path && method !== "POST" && method !== "DELETE" && !(flushing && queue.length === 1)) {
+    last.body = { ...(last.body ?? {}), ...(body ?? {}) };
+  } else {
+    queue.push({ id, method, path, body });
+  }
+  writeOutbox(queue);
+  paintSyncStatus();
+  void flushOutbox();
+}
+
+/** Sends queued changes in order; stops at the first one that can't go yet and retries later */
+async function flushOutbox(): Promise<void> {
+  if (flushing || !me) return;
+  flushing = true;
+  clearTimeout(retryTimer);
+  try {
+    for (let queue = readOutbox(); queue.length; queue = readOutbox()) {
+      const next = queue[0];
+      try {
+        await api(next.path, {
+          method: next.method,
+          body: next.body ? JSON.stringify(next.body) : undefined,
+          requestId: next.id,
+        });
+      } catch (e) {
+        const status = e instanceof HttpError ? e.status : 0;
+        // No signal, too slow, or the server's busy: keep it and try again later
+        if (status === 0 || status >= 500 || status === 408 || status === 429) {
+          syncFailing = true;
+          retryTimer = window.setTimeout(() => void flushOutbox(), retryDelay);
+          retryDelay = Math.min(retryDelay * 2, 30000);
+          return;
+        }
+        // The server won't take it (e.g. the workout was deleted): drop it and move on
+        console.warn("Dropped a change the server refused", next, status);
+      }
+      writeOutbox(readOutbox().filter((w) => w.id !== next.id));
+      syncFailing = false;
+      retryDelay = 2000;
+    }
+  } finally {
+    flushing = false;
+    paintSyncStatus();
+  }
+}
+
+window.addEventListener("online", () => void flushOutbox());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") void flushOutbox();
+  else flushDebounced();
+});
+window.addEventListener("pagehide", flushDebounced);
+
+/** The small "saved on your phone" note, in a workout's header and at the foot of home */
+function paintSyncStatus(): void {
+  const waiting = readOutbox().length;
+  const text = waiting && syncFailing ? "Saved on your phone · syncs when there's signal" : "";
+  const el = document.getElementById("save-status");
+  if (el) {
+    el.textContent = text;
+    el.classList.remove("failed");
+  }
+  const note = document.getElementById("sync-note");
+  if (note) {
+    note.hidden = !waiting;
+    note.textContent = waiting
+      ? `${waiting} change${waiting === 1 ? "" : "s"} saved on your phone, waiting to sync`
+      : "";
+  }
 }
 
 /** Like api, but hands back the server's error message for forms to show */
@@ -221,6 +460,34 @@ interface Me {
 
 /** Who's logged in on this device: undefined until checked, null when no one is */
 let me: Me | null | undefined;
+
+// Remembered so the app opens without waiting on the network; the server still checks
+const ME_KEY = "workout-me";
+
+function rememberMe(user: Me): void {
+  try {
+    localStorage.setItem(ME_KEY, JSON.stringify(user));
+  } catch {
+    /* asks again next time */
+  }
+}
+
+function forgetMe(): void {
+  try {
+    localStorage.removeItem(ME_KEY);
+  } catch {
+    /* nothing saved */
+  }
+}
+
+function savedMe(): Me | null {
+  try {
+    const user = JSON.parse(localStorage.getItem(ME_KEY) ?? "null") as Me | null;
+    return user && typeof user.id === "number" ? user : null;
+  } catch {
+    return null;
+  }
+}
 
 function renderLogin(mode: "login" | "signup" = "login"): void {
   const signup = mode === "signup";
@@ -268,6 +535,7 @@ function renderLogin(mode: "login" | "signup" = "login"): void {
       return;
     }
     me = result.data.user;
+    rememberMe(me);
     route();
   });
   form.querySelector<HTMLInputElement>("input")!.focus();
@@ -316,6 +584,7 @@ async function renderSetup(token: string): Promise<void> {
       return;
     }
     me = result.data.user;
+    rememberMe(me);
     // Drop the used token from the address bar and history
     history.replaceState(null, "", location.pathname);
     route();
@@ -324,48 +593,52 @@ async function renderSetup(token: string): Promise<void> {
 }
 
 async function logOut(): Promise<void> {
+  const waiting = readOutbox().length;
+  if (waiting && !confirm(`${waiting} change${waiting === 1 ? " hasn't" : "s haven't"} synced yet and will be lost. Log out anyway?`)) {
+    return;
+  }
   await fetch(`${API_URL}/logout`, { method: "POST" }).catch(() => null);
+  // Nothing of this account stays on the phone
+  clearCache();
+  writeOutbox([]);
+  forgetMe();
   me = null;
   history.replaceState(null, "", location.pathname);
   route();
 }
 
-// Saves are fire-and-forget from the UI's point of view; the status spot only speaks up
-// when one fails, and clears once saving works again
-let pendingSaves = 0;
+/** The workout on screen, kept on the phone as it changes so it survives bad signal */
+let liveSession: Session | null = null;
+/** Set when the workout on screen is changed here, so fresh server data doesn't redraw over it */
+let liveSessionTouched = false;
 
-function setSaveStatus(text: string, failed = false): void {
-  const el = document.getElementById("save-status");
-  if (!el) return;
-  el.textContent = text;
-  el.classList.toggle("failed", failed);
-}
-
+/** Queues a change (it always succeeds: it's on the phone) and keeps the open workout saved */
 async function save(path: string, body: Record<string, unknown>, method = "PATCH"): Promise<boolean> {
-  pendingSaves++;
-  try {
-    await api(path, { method, body: JSON.stringify(body) });
-    pendingSaves--;
-    if (pendingSaves === 0) setSaveStatus("");
-    return true;
-  } catch {
-    pendingSaves--;
-    setSaveStatus("Not saved — check signal", true);
-    return false;
+  if (liveSession && path.startsWith(`/sessions/${liveSession.id}`)) {
+    liveSessionTouched = true;
+    writeCache(`/sessions/${liveSession.id}`, { session: liveSession });
   }
+  enqueue(method, path, body);
+  return true;
 }
 
-const debounceTimers = new Map<string, number>();
+const debounced = new Map<string, { timer: number; run: () => void }>();
 
 function saveLater(key: string, path: string, body: Record<string, unknown>, method = "PATCH"): void {
-  clearTimeout(debounceTimers.get(key));
-  debounceTimers.set(
-    key,
-    window.setTimeout(() => {
-      debounceTimers.delete(key);
-      save(path, body, method);
-    }, 600)
-  );
+  clearTimeout(debounced.get(key)?.timer);
+  const run = () => {
+    debounced.delete(key);
+    void save(path, body, method);
+  };
+  debounced.set(key, { timer: window.setTimeout(run, 600), run });
+}
+
+/** Typing that hasn't been saved yet goes into the queue now (the app is closing or hiding) */
+function flushDebounced(): void {
+  for (const { timer, run } of [...debounced.values()]) {
+    clearTimeout(timer);
+    run();
+  }
 }
 
 // --- Formatting ---
@@ -688,28 +961,45 @@ function shiftDate(date: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
+const LATEST_WEEK = "/week:latest";
+
 async function renderHome(keepScroll = false): Promise<void> {
-  const scrollY = window.scrollY;
-  if (!keepScroll) app.innerHTML = `<p class="loading">Loading…</p>`;
   const today = localToday();
-  let sequences: Sequence[];
-  let sessions: SessionSummary[];
-  let week: Week;
-  // Pain reports go in the Log too; the Log still loads if they don't
-  const painLoad = api<{ reports: PainReport[] }>("/pain?limit=100").catch(() => ({ reports: [] as PainReport[] }));
-  let pains: PainReport[];
-  try {
-    // Three days back, today, three days ahead
-    [{ sequences }, { sessions }, { week }] = await Promise.all([
-      api<{ sequences: Sequence[] }>("/sequences"),
-      api<{ sessions: SessionSummary[] }>("/sessions"),
-      api<{ week: Week }>(`/week?today=${today}&start=${shiftDate(today, -3)}`),
-    ]);
-    ({ reports: pains } = await painLoad);
-  } catch {
-    app.innerHTML = `<p class="loading">Couldn't load workouts. Check your connection and reopen.</p>`;
-    return;
-  }
+  // Three days back, today, three days ahead
+  const weekPath = `/week?today=${today}&start=${shiftDate(today, -3)}`;
+  const drawn = await loadScreen<[{ sequences: Sequence[] }, { sessions: SessionSummary[] }, { week: Week }, { reports: PainReport[] }]>(
+    ["/sequences", "/sessions", weekPath, "/pain?limit=100"],
+    ([{ sequences }, { sessions }, { week }, { reports }], redraw) => {
+      writeCache(LATEST_WEEK, { week });
+      paintHome(today, sequences, sessions, week, reports, keepScroll || redraw);
+    },
+    {
+      stillHere: () => !location.hash.replace("#", ""),
+      canRedraw: () => !sheetOpen() && !drag,
+      quiet: keepScroll,
+      // A new day without a saved week: use the last one if it covers today
+      saved: (path) => {
+        if (path !== weekPath) return null;
+        const last = readCache<{ week: Week }>(LATEST_WEEK)?.week;
+        if (!last?.days.some((d) => d.date === today)) return null;
+        return {
+          week: { ...last, days: last.days.map((d) => ({ ...d, isToday: d.date === today, isPast: d.date < today })) },
+        };
+      },
+    }
+  );
+  if (!drawn) app.innerHTML = `<p class="loading">Couldn't load workouts. Check your connection and reopen.</p>`;
+}
+
+function paintHome(
+  today: string,
+  sequences: Sequence[],
+  sessions: SessionSummary[],
+  week: Week,
+  pains: PainReport[],
+  keepScroll: boolean
+): void {
+  const scrollY = window.scrollY;
   const allDays = week.days;
 
   const usual = new Map(sequences.map((s) => [s.id, s.typicalMinutes]));
@@ -821,9 +1111,11 @@ async function renderHome(keepScroll = false): Promise<void> {
       ${sessions.length ? `<div class="history sticker">${history}</div>` : history}
     </section>
     <footer class="account-footer">
+      <p id="sync-note" class="sync-note" hidden></p>
       Logged in as <strong>${escapeHtml(me?.username ?? "")}</strong> · <button id="log-out" class="link-button">Log out</button>
     </footer>
   `;
+  paintSyncStatus();
   document.getElementById("log-out")!.addEventListener("click", () => void logOut());
   if (keepScroll) window.scrollTo(0, scrollY);
 
@@ -1187,15 +1479,17 @@ function openLadderSheet(
 }
 
 async function renderPreview(sequenceId: string): Promise<void> {
-  app.innerHTML = `<p class="loading">Loading…</p>`;
-  let sequence: Sequence | undefined;
-  try {
-    const { sequences } = await api<{ sequences: Sequence[] }>("/sequences");
-    sequence = sequences.find((s) => s.id === sequenceId);
-  } catch {
-    app.innerHTML = `<p class="loading">Couldn't load this workout. <a href="#">Back</a></p>`;
-    return;
-  }
+  const drawn = await loadScreen<[{ sequences: Sequence[] }]>(
+    ["/sequences"],
+    ([{ sequences }], redraw) => paintPreview(sequenceId, sequences, redraw),
+    { stillHere: () => location.hash === `#sequence-${encodeURIComponent(sequenceId)}` || location.hash === `#sequence-${sequenceId}` }
+  );
+  if (!drawn) app.innerHTML = `<p class="loading">Couldn't load this workout. <a href="#">Back</a></p>`;
+}
+
+function paintPreview(sequenceId: string, sequences: Sequence[], keepScroll: boolean): void {
+  const scrollY = window.scrollY;
+  const sequence = sequences.find((s) => s.id === sequenceId);
   if (!sequence) {
     app.innerHTML = `<p class="loading">That workout isn't around anymore. <a href="#">Back</a></p>`;
     return;
@@ -1240,8 +1534,8 @@ async function renderPreview(sequenceId: string): Promise<void> {
       chip.disabled = true;
       try {
         const [{ ladders }, { exercises }] = await Promise.all([
-          api<{ ladders: Ladder[] }>("/ladders"),
-          api<{ exercises: Exercise[] }>("/exercises"),
+          apiOrCache<{ ladders: Ladder[] }>("/ladders"),
+          apiOrCache<{ exercises: Exercise[] }>("/exercises"),
         ]);
         const ladder = ladders.find((l) => l.id === chip.dataset.ladder);
         if (ladder) {
@@ -1258,19 +1552,27 @@ async function renderPreview(sequenceId: string): Promise<void> {
     });
   });
 
+  if (keepScroll) window.scrollTo(0, scrollY);
+
   const startBtn = document.getElementById("start") as HTMLButtonElement;
   startBtn.addEventListener("click", async () => {
     startBtn.disabled = true;
+    startBtn.textContent = "Starting…";
     try {
+      // Safe to retry: the server reopens today's session for this workout rather than making two
       const { session } = await api<{ session: Session }>("/sessions", {
         method: "POST",
-        body: JSON.stringify({ sequenceId: sequence!.id, date: localToday() }),
+        body: JSON.stringify({ sequenceId: sequence.id, date: localToday() }),
+        timeoutMs: 30000,
       });
+      // Saved on the phone, so the workout opens at once and works from here on without signal
+      writeCache(`/sessions/${session.id}`, { session });
       // Replace so Back from the session goes home, not to the preview
       location.replace(`#session-${session.id}`);
     } catch {
       startBtn.disabled = false;
-      alert("Couldn't start that workout. Check your connection.");
+      startBtn.textContent = "Start";
+      alert("Starting a workout needs a bit of signal. Once it's started, everything saves without it.");
     }
   });
 }
@@ -1342,7 +1644,7 @@ function bindPastNotes(session: Session): void {
         more.textContent = "Loading…";
         try {
           const query = panel.dataset.item ? `?item=${panel.dataset.item}` : "";
-          ({ notes: all } = await api<{ notes: PastNote[] }>(`/sessions/${session.id}/past-notes${query}`));
+          ({ notes: all } = await apiOrCache<{ notes: PastNote[] }>(`/sessions/${session.id}/past-notes${query}`));
         } catch {
           more.textContent = `${count} notes ▾`;
           alert("Couldn't load the older notes. Check your connection.");
@@ -1516,20 +1818,23 @@ function autoGrow(el: HTMLTextAreaElement): void {
 }
 
 async function renderSession(id: number): Promise<void> {
-  app.innerHTML = `<p class="loading">Loading…</p>`;
-  let session: Session;
-  let ladders: Map<string, Ladder>;
-  try {
-    const [s, l] = await Promise.all([
-      api<{ session: Session }>(`/sessions/${id}`),
-      api<{ ladders: Ladder[] }>("/ladders"),
-    ]);
-    session = s.session;
-    ladders = new Map(l.ladders.map((ladder) => [ladder.id, ladder]));
-  } catch {
-    app.innerHTML = `<p class="loading">Couldn't load this workout. <a href="#">Back</a></p>`;
-    return;
-  }
+  liveSessionTouched = false;
+  const drawn = await loadScreen<[{ session: Session }, { ladders: Ladder[] }]>(
+    [`/sessions/${id}`, "/ladders"],
+    ([{ session }, { ladders }], redraw) =>
+      paintSession(session, new Map(ladders.map((ladder) => [ladder.id, ladder])), redraw),
+    {
+      stillHere: () => location.hash === `#session-${id}`,
+      // What's on the phone wins over the server until it has synced
+      canRedraw: () => !sheetOpen() && !liveSessionTouched && !pendingFor(`/sessions/${id}`),
+    }
+  );
+  if (!drawn) app.innerHTML = `<p class="loading">Couldn't load this workout. <a href="#">Back</a></p>`;
+}
+
+function paintSession(session: Session, ladders: Map<string, Ladder>, keepScroll: boolean): void {
+  const scrollY = window.scrollY;
+  liveSession = session;
 
   app.innerHTML = `
     <header class="session-header">
@@ -1573,7 +1878,7 @@ async function renderSession(id: number): Promise<void> {
       if (!item || !ladder || item.rung === null) return;
       chip.disabled = true;
       try {
-        const { exercises } = await api<{ exercises: Exercise[] }>("/exercises");
+        const { exercises } = await apiOrCache<{ exercises: Exercise[] }>("/exercises");
         openLadderSheet(
           ladder,
           exercises,
@@ -1584,8 +1889,16 @@ async function renderSession(id: number): Promise<void> {
           },
           {
             current: item.rung,
-            choose: (rung) =>
-              api(`/sessions/${session.id}/items/${item.id}/rung`, { method: "PUT", body: JSON.stringify({ rung }) }),
+            choose: async (rung) => {
+              // Changing rung rebuilds the card on the server, so it needs signal; queued
+              // changes go first so they land on the card before it changes
+              await flushOutbox();
+              const { session: fresh } = await api<{ session: Session }>(`/sessions/${session.id}/items/${item.id}/rung`, {
+                method: "PUT",
+                body: JSON.stringify({ rung }),
+              });
+              writeCache(`/sessions/${session.id}`, { session: { ...fresh, rest_seconds: session.rest_seconds } });
+            },
           }
         );
       } catch {
@@ -1633,19 +1946,27 @@ async function renderSession(id: number): Promise<void> {
             sheet.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.disabled = true));
             const body: Record<string, unknown> = { finished: true, ...ratings };
             if (word) body.word = word;
-            let promotions: Promotion[] | null = null;
+            // Straight to the server when there's signal, to show any level-ups; otherwise it
+            // waits in the queue (same id, so it can't count twice) and finishes on the phone
+            let promotions: Promotion[] = [];
+            const requestId = newRequestId();
             try {
+              // Changes still waiting must land first (they decide level-ups), so join the queue
+              if (readOutbox().length || !navigator.onLine) throw new Error("queue first");
               ({ promotions } = await api<{ promotions: Promotion[] }>(`/sessions/${session.id}`, {
                 method: "PATCH",
                 body: JSON.stringify(body),
+                requestId,
+                timeoutMs: 8000,
               }));
             } catch {
-              setSaveStatus("Not saved — check signal", true);
+              enqueue("PATCH", `/sessions/${session.id}`, body, requestId);
             }
-            if (promotions) {
+            {
               session.finished_at = new Date().toISOString();
               session.word = word;
               Object.assign(session, ratings);
+              writeCache(`/sessions/${session.id}`, { session });
               confetti(from, 60);
               document.getElementById("finish-area")!.innerHTML = renderFinish(session);
               updateProgress(session);
@@ -1656,8 +1977,6 @@ async function renderSession(id: number): Promise<void> {
                 close();
                 if (location.hash === `#session-${session.id}`) location.hash = "";
               }, promotions.length ? 2600 : 900);
-            } else {
-              sheet.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.disabled = false));
             }
           };
           sheet.querySelectorAll<HTMLButtonElement>("[data-word]").forEach((chip) =>
@@ -1801,6 +2120,7 @@ async function renderSession(id: number): Promise<void> {
   autoGrow(sessionNotes);
   sessionNotes.addEventListener("input", () => {
     autoGrow(sessionNotes);
+    session.notes = sessionNotes.value;
     saveLater("session-notes", `/sessions/${session.id}`, { notes: sessionNotes.value });
   });
 
@@ -1819,9 +2139,20 @@ async function renderSession(id: number): Promise<void> {
       }, 3000);
       return;
     }
-    await api(`/sessions/${session.id}`, { method: "DELETE" });
+    try {
+      await api(`/sessions/${session.id}`, { method: "DELETE" });
+    } catch {
+      deleteBtn.textContent = "Delete this workout";
+      deleteBtn.classList.remove("armed");
+      alert("Deleting needs a bit of signal. Try again in a moment.");
+      return;
+    }
+    writeOutbox(readOutbox().filter((w) => !w.path.startsWith(`/sessions/${session.id}`)));
     location.hash = "";
   });
+
+  paintSyncStatus();
+  if (keepScroll) window.scrollTo(0, scrollY);
 }
 
 // --- Report pain ---
@@ -1870,7 +2201,8 @@ async function openPainSheet(): Promise<void> {
   let areas: PainArea[];
   let reports: PainReport[];
   try {
-    ({ areas, reports } = await api<{ areas: PainArea[]; reports: PainReport[] }>("/pain"));
+    // Same address as home uses, so the copy saved there opens this without signal
+    ({ areas, reports } = await apiOrCache<{ areas: PainArea[]; reports: PainReport[] }>("/pain?limit=100"));
   } catch {
     alert("Couldn't load. Check your connection.");
     return;
@@ -1973,14 +2305,28 @@ async function openPainSheet(): Promise<void> {
       logBtn.addEventListener("click", async () => {
         if (!areaId) return;
         logBtn.disabled = true;
+        const body = { areaId, date: localToday(), intensity, note: note.value.trim() };
+        const requestId = newRequestId();
+        let queued = false;
         try {
-          ({ reports } = await api<{ reports: PainReport[] }>("/pain", {
-            method: "POST",
-            body: JSON.stringify({ areaId, date: localToday(), intensity, note: note.value.trim() }),
-          }));
+          try {
+            ({ reports } = await api<{ reports: PainReport[] }>("/pain", {
+              method: "POST",
+              body: JSON.stringify(body),
+              requestId,
+              timeoutMs: 8000,
+            }));
+          } catch (e) {
+            if (e instanceof HttpError && e.status < 500) throw e;
+            // No signal: it waits on the phone (same id, so it can't be logged twice)
+            enqueue("POST", "/pain", body, requestId);
+            queued = true;
+          }
           changed = true;
           logged.hidden = false;
-          logged.textContent = `Logged ${areas.find((a) => a.id === areaId)?.name ?? ""} for today.`;
+          logged.textContent = queued
+            ? `Logged ${areas.find((a) => a.id === areaId)?.name ?? ""} on your phone. It syncs when there's signal.`
+            : `Logged ${areas.find((a) => a.id === areaId)?.name ?? ""} for today.`;
           areaId = null;
           intensity = null;
           note.value = "";
@@ -2528,13 +2874,26 @@ async function renderCrew(month?: string): Promise<void> {
   const monthName = new Date(y, m - 1, 1).toLocaleDateString("en-US", { month: "long", year: "numeric" });
   const isThisMonth = ym === today.slice(0, 7);
 
-  app.innerHTML = `<p class="loading">Loading…</p>`;
-  let data: { me: number; users: { id: number; username: string }[]; sessions: CrewSession[] };
-  try {
-    data = await api(`/crew?from=${gridStart}&to=${gridEnd}`);
-  } catch {
-    app.innerHTML = `<p class="loading">Couldn't load the calendar. Check your connection.</p>`;
-    return;
+  type CrewData = { me: number; users: { id: number; username: string }[]; sessions: CrewSession[] };
+  const path = `/crew?from=${gridStart}&to=${gridEnd}`;
+  const here = location.hash;
+  let data = readCache<CrewData>(path);
+  if (data) {
+    // Shown from the phone; redrawn if the server has something newer
+    const shown = JSON.stringify(data);
+    void api<CrewData>(path)
+      .then((fresh) => {
+        if (JSON.stringify(fresh) !== shown && location.hash === here && !sheetOpen()) void renderCrew(month);
+      })
+      .catch(() => {});
+  } else {
+    app.innerHTML = `<p class="loading">Loading…</p>`;
+    try {
+      data = await api<CrewData>(path);
+    } catch {
+      app.innerHTML = `<p class="loading">Couldn't load the calendar. Check your connection.</p>`;
+      return;
+    }
   }
   const color = (userId: number) =>
     CREW_COLORS[Math.max(0, data.users.findIndex((u) => u.id === userId)) % CREW_COLORS.length];
@@ -2639,13 +2998,22 @@ async function route(): Promise<void> {
     return;
   }
   if (me === undefined) {
-    app.innerHTML = `<p class="loading">Loading…</p>`;
-    try {
-      me = (await api<{ user: Me | null }>("/me")).user;
-    } catch {
-      app.innerHTML = `<p class="loading">Couldn't load workouts. Check your connection and reopen.</p>`;
-      return;
+    me = savedMe();
+    if (me) {
+      // Opens straight away as the remembered user; the server confirms in the background
+      void checkLogin();
+    } else {
+      app.innerHTML = `<p class="loading">Loading…</p>`;
+      try {
+        me = (await api<{ user: Me | null }>("/me")).user;
+        if (me) rememberMe(me);
+      } catch {
+        app.innerHTML = `<p class="loading">Couldn't load workouts. Check your connection and reopen.</p>`;
+        return;
+      }
     }
+    // Anything saved on the phone last time goes out now
+    void flushOutbox();
   }
   if (!me) {
     painButton.hidden = true;
@@ -2656,10 +3024,46 @@ async function route(): Promise<void> {
   const preview = location.hash.match(/^#sequence-(.+)$/);
   const crew = location.hash.match(/^#crew(?:-(\d{4}-\d{2}))?$/);
   painButton.hidden = !!preview || !!crew;
+  if (!session) liveSession = null;
   if (session) renderSession(Number(session[1]));
   else if (preview) renderPreview(decodeURIComponent(preview[1]));
   else if (crew) void renderCrew(crew[1]);
   else renderHome();
+}
+
+/** Checks the remembered login with the server; logs out here if it has ended */
+async function checkLogin(): Promise<void> {
+  try {
+    const { user } = await api<{ user: Me | null }>("/me");
+    if (!user) {
+      me = null;
+      forgetMe();
+      void route();
+    } else if (user.id !== me?.id || user.username !== me?.username) {
+      me = user;
+      rememberMe(user);
+      void route();
+    }
+  } catch {
+    /* no signal: carry on as the remembered user */
+  }
+}
+
+// The app's own files are kept on the phone by a service worker, so it opens without
+// signal. A new version takes over in the background and is loaded from the home
+// screen (never in the middle of a workout).
+if ("serviceWorker" in navigator) {
+  const hadVersion = !!navigator.serviceWorker.controller;
+  // Missing in development (vite dev server), which is fine
+  void navigator.serviceWorker.register("/workout/sw.js", { scope: "/workout/" }).catch(() => {});
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadVersion) return;
+    const reloadOnHome = () => {
+      if (!location.hash.replace("#", "") && !sheetOpen() && !readOutbox().length) location.reload();
+    };
+    reloadOnHome();
+    window.addEventListener("hashchange", () => setTimeout(reloadOnHome, 0));
+  });
 }
 
 window.addEventListener("hashchange", () => void route());

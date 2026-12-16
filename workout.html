@@ -13,7 +13,9 @@
   <meta name="theme-color" content="#1c1736" media="(prefers-color-scheme: dark)" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght,SOFT,WONK@9..144,600..800,100,1&family=Nunito:wght@600;700;800&display=swap" />
+  <!-- Fonts load in the background so slow signal never holds up the app (it uses
+       system fonts until they arrive, and the service worker keeps them after that) -->
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght,SOFT,WONK@9..144,600..800,100,1&family=Nunito:wght@600;700;800&display=swap" media="print" onload="this.media='all'" />
 </head>
 <body>
   <div id="app"></div>

@@ -203,6 +203,36 @@ workoutRouter.post("/api/admin/setup-link", (req, res) => {
 
 workoutRouter.use("/api", requireUser);
 
+// The app retries saves until they get through, so a save that landed but whose answer
+// was lost may arrive again. Each carries an X-Request-Id; a repeat gets the first answer
+// back instead of being applied twice. Kept in memory for a day.
+const answered = new Map<string, { status: number; body: unknown; at: number }>();
+const ANSWER_TTL_MS = 24 * 60 * 60 * 1000;
+
+workoutRouter.use("/api", (req, res, next) => {
+  const requestId = req.headers["x-request-id"];
+  if (req.method === "GET" || typeof requestId !== "string" || requestId.length > 100) return next();
+  const key = `${U(res)}:${requestId}`;
+  const seen = answered.get(key);
+  if (seen && Date.now() - seen.at < ANSWER_TTL_MS) {
+    res.status(seen.status).json(seen.body);
+    return;
+  }
+  const json = res.json.bind(res);
+  res.json = (body: unknown) => {
+    // Remember real answers, not server errors (those should be tried again)
+    if (res.statusCode < 500) {
+      answered.set(key, { status: res.statusCode, body, at: Date.now() });
+      for (const [k, v] of answered) {
+        if (answered.size <= 5000 && Date.now() - v.at < ANSWER_TTL_MS) break;
+        answered.delete(k);
+      }
+    }
+    return json(body);
+  };
+  next();
+});
+
 function isPositiveInt(v: unknown): v is number {
   return Number.isInteger(v) && (v as number) > 0;
 }
